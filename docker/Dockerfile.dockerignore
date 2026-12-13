@@ -4,6 +4,8 @@
 # runtime stage copies nothing but the virtualenv. Without these rules the
 # context was 4.3 GB, of which test_data/ alone was 3.4 GB of real screen
 # data that has no business being sent anywhere.
+# BuildKit reads this file for docker/Dockerfile only; at the repo root, code
+# indexers read it as their own ignore list and skip everything but README.md.
 *
 # Everything the wheel build actually needs, re-admitted by name so a new
 # large directory cannot silently rejoin the context.
