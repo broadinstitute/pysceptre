@@ -81,6 +81,389 @@ worker per chunk, costing more than the parallelism saves.
     docstring for months across a change that reversed it, which is the
     reason this page exists.
 
+## Gene pieces across target chunks
+
+`GenePrecomputation` keeps only coefficients and theta, and the gene jobs
+of the complement engine rebuild a gene's pieces (`y`, `mu`, `a`, `w`, `D`,
+stacked) from them. Rebuilt once per (gene, chunk), that is one build per
+chunk a gene is paired in: a 190-target slice of day0 cut into 14 chunks
+runs 193 gene jobs for 26 genes.
+
+`_GenePieceCache` keeps a gene's `y`, `mu` and stacked array between the
+chunks that test it, which reverses `GenePrecomputation`'s rule of retaining
+no pieces, in bounded form. `a`, `w` and `D` are read as views of the stacked array,
+which halves what an entry holds: `(p + 4) * 8 * n_cells` bytes, 68 MB at
+567,690 cells and 11 covariates. Reading `D` as the view `stacked[:, 2:].T`
+moves no bit of `z_orig`: `D[:, trt_idxs]` comes out in the same memory
+order from the view as from a C-ordered `D`, so its row sums add in the same
+order.
+
+The cache knows the future. Every gene's chunks are known before the first
+one runs, so an entry is dropped once its gene's last chunk has read it, and
+when an entry would pass the cap the one read furthest ahead is evicted, or
+the new one is not kept. Plain LRU does badly here: late chunks name most
+genes in nearly the same order, so the least recently used entry is often
+the next one wanted.
+
+The cap is twice `chunk_memory_gb` (`_PIECE_CACHE_CAP_FACTOR`), **on top
+of** the chunk budget, not inside it, so peak memory can grow by up to that
+much. Without a cap, the rule above is the only bound: an entry lives from
+its gene's first chunk to its last, so an analysis that pairs every gene
+with targets in many chunks would hold every gene at once, `n_genes * (p +
+4) * 8 * n_cells` bytes. On the slice above, at a 1 GB cap, about 130 of
+the 193 jobs reuse an entry (the count moves by one or two with the order
+the workers reach the cap). At the default 2 GB cap all 26 genes' entries
+fit at once (1.7 GB at most), so the slice runs as with no cap: about 160
+jobs reuse an entry, and the rest are each gene's first build and two
+overlapping chunks' jobs building one gene.
+
+Under the fork backend the cache is off. A forked worker's cache dies with
+its process at the end of the chunk, so it could never hit, and the per-job
+build is what runs.
+
+## Gene pieces in two passes
+
+`compute_precomputation_pieces` writes `a`, `w` and `D` straight into the
+stacked `(n_cells, p + 2)` array the null statistics read, and returns `a`,
+`w` and `D` as views of it. With numba it takes two passes over the cells.
+The first computes `mu`, `a` and `w` and sums `Zt_wZ` from `X` and `w`; the
+eigendecomposition of that `p x p` matrix gives `M = Lambda^(-1/2) V^T`; the
+second writes each cell's `D` column, `w_i * M @ x_i`. No `wZ`, no separate
+`D` and no strided copy of `D.T` are made.
+
+The two compiled passes release the GIL and call no BLAS. On Accelerate,
+BLAS calls from the gene pool's threads run one at a time, so the
+`X.T @ wZ` and `M @ wZ.T` products the numpy route makes would wait on
+each other's threads.
+
+The sums run in another order than BLAS's, so `mu` moves in its last bits
+and `D`, which divides by the square roots of `Zt_wZ`'s eigenvalues, by more:
+the relaxed tolerance, not bit identity, is what this route keeps against
+the numpy one. Without numba, the numpy route fills the same stacked array.
+
+## One gene pool across target chunks
+
+With threads and more than one gene worker, `_run_target_chunks` keeps one
+gene pool for the whole run instead of one per chunk. A chunk's gene jobs
+are submitted as soon as its targets are prepared, and the main thread then
+waits only for the previous chunk's jobs, so at most two chunks' jobs are
+queued or running at once. A chunk of 9 gene jobs on 8 workers used to end
+on its longest job while 7 workers waited; now they take the next chunk's
+jobs.
+
+Nothing that moves a number changes. The chunk layout, the order the
+chunks are prepared in and each target's draws are the same, each gene job
+reads only its own chunk's targets, and results are collected into a dict
+keyed by pair, in the same order as before. The jobs of both chunks read
+their targets from one dict in `_WORKER_STATE`; a chunk's targets leave it
+once all its jobs are done. The cost is one more chunk of draws alive.
+
+Two chunks' jobs for one gene can now overlap. Both read the gene piece
+cache, and if the later one starts before the earlier one has stored its
+pieces it builds them again: same pieces, one more build.
+
+The fork backend keeps a pool per chunk: a forked worker sees only the
+state that existed when it was forked, so it cannot take a chunk prepared
+later.
+
+## Target prepares before the gene fits
+
+With more than one worker, `run_discovery_ntcells_complement` hands its gene
+fits to `_run_target_chunks` as a callable, which runs them after it has
+submitted the first chunk prepares. The target fits and
+their draws read nothing the gene fits produce, so the first chunk's targets
+are fitted and drawn while the genes are, and the first gene jobs no longer
+wait for them after the gene stage ends.
+
+Up to `_PREFETCH_EXTRA` prepares are queued behind the running ones, so a
+prepare thread starts the next chunk the moment it finishes one, instead of
+sitting idle until the gene fits return or the main loop has drained the
+previous chunk's gene jobs. The prepare threads are what set the run's
+length when target fits dominate, so time they sit idle is time added to
+the run. The cost is memory: up to `depth + _PREFETCH_EXTRA` prepared chunks
+are alive, plus the two whose gene jobs are in flight. On the complement
+CRT path their bytes are also bounded, see "Prepares within a byte budget".
+
+On the complement path `depth` is `max(_PREFETCH_DEPTH, n_jobs)`, never more
+than the chunks after the first, and each prepare draws on
+`n_jobs // max(_PREFETCH_DEPTH, depth)` threads, so at `n_jobs` above three
+every prepare draws on its own thread. `n_jobs` is split between prepares
+and draw threads this way because a prepare's batched logistic fit runs on
+one thread, while its draws are a smaller share that maps: more prepares
+divide the larger part. `PYSCEPTRE_PREFETCH_DEPTH` sets `depth` on both
+paths; the NT-cells path keeps `_PREFETCH_DEPTH` and `n_jobs // 3` draw
+threads.
+
+Measured on a 14-core Mac (Apple Accelerate) on a slice of day0 (190
+targets, 2,052 pairs, 26 genes, 567,690 cells, 14 chunks), median of nine
+rotated repetitions in one process, as depth:draw threads:
+
+| n_jobs | before | candidates |
+|---|---|---|
+| 8 | 3:2 4.58 s | 4:2 4.23, 5:1 4.22, 5:2 4.08, 6:1 4.12, 4:4 4.10, **8:1 4.06** |
+| 4 | 3:1 5.04 s | 2:1 6.17, 2:2 5.42, **4:1 4.63** |
+
+At `n_jobs=8` the call used 8.2 cores on average against 6.8 before (CPU
+time over wall), and peak RSS rose from about 5.2 GB to 6.5 GB: more chunks
+are prepared at once, and more dense logistic fits run together.
+
+Nothing that moves a number changes: each target seeds from its own name,
+the chunk layout and each chunk's batch are the same, and the gene fits run
+as before. At `n_jobs=1` nothing is prefetched, so the order of the work is
+unchanged.
+
+## Prepares within a byte budget
+
+With `depth = n_jobs` prepares, peak memory grew with `n_jobs` and the time
+did not: past eight threads more prepares only add dense logistic fits
+alive at once. On the complement CRT path `_run_target_chunks` therefore
+also keeps the submitted, untested chunks within
+`_PREFETCH_BUDGET_FACTOR * chunk_memory_gb` bytes. A prepare still running
+is charged its chunk's fit working arrays (`irls_bytes_per_column` per
+target) plus its draws, estimated by `_draw_bytes_per_target` until the
+first chunk is prepared and then from the last prepared chunk's bytes per
+target. A finished chunk waiting for the main loop is charged what it
+holds (`_prepared_bytes`: its fitted probabilities and draws). A further
+prepare is submitted only while the total plus its estimate fits, or when
+none is outstanding, so the run never stalls and never runs fully serial.
+Submission is rechecked when a prepare finishes, not only when the main
+loop takes one, since a finished chunk holds far less than a running one.
+`depth` and `_PREFETCH_EXTRA` still cap the count, so a budget that never
+binds is the previous schedule exactly.
+
+The budget scales with the data through `chunk_memory_gb`, which already
+sizes each chunk: a chunk's estimate stays near the budget as cells grow,
+until it is one target wide. It does not scale with `n_jobs`. Permutations
+and the NT-cells path keep the count alone.
+
+The factor was chosen on a 14-core Mac (Apple Accelerate) on the day0
+slice (190 targets, 14 chunks of 14, 567,690 cells): a running 14-target
+chunk is charged about 0.97 GB before any chunk is measured and 0.8 GB
+after, a finished one holds about 0.19 GB. Medians of seven rotated
+repetitions in one process, seconds, with the most prepares seen running
+at once:
+
+| factor | n_jobs=8 | n_jobs=12 |
+|---|---|---|
+| no budget | 3.44 (8) | 3.50 (12) |
+| 4 | 3.65 (5) | 3.66 (5) |
+| 5 | 3.37 (5) | 3.43 (6) |
+| 6 | 3.48 (6) | 3.41 (6 to 7) |
+| `PYSCEPTRE_PREFETCH_DEPTH=4`, no budget | 3.58 (4) | 3.72 (4) |
+
+5 is the smallest factor that ties no budget at `n_jobs=8` (fastest in 5
+of 7 repetitions). A fixed depth of four costs more than a budget allowing
+five at once, because the budget keeps `n_jobs` prepare threads and refills
+one the moment a chunk finishes. Results do not depend on the factor: every chunk's batch and
+every target's draws are unchanged, and one result hash held over every
+run above.
+
+## Gene jobs as their genes are fit
+
+With a thread gene pool, the gene fits no longer gate every gene job. The
+one `fit_all_genes` call runs on a thread of its own, and through a private
+hook in `_GENE_FIT_STATE` it submits its fits to the gene pool, ordered by
+the first chunk that tests each gene, so the first chunk's genes are fit
+first. The main thread meanwhile takes prepared chunks as before, and a
+gene job is submitted to the pool as soon as both its chunk is prepared and
+its gene is fit (`_GeneFitGate`). The fits and gene jobs together use
+`n_jobs` threads, not twice that.
+
+At most half of the gene pool's workers (at least one) hold a fit, queued
+or running, at a time: each fit that finishes releases its gene's jobs and
+only then lets the next fit be submitted. A released gene job, a gene job
+whose gene is already fit and a stage-1 cell build therefore queue ahead of
+every fit not yet submitted, so they run while the gene fits do instead of
+after the last one. Submitting all fits at once kept every worker on a fit
+until none was left waiting; where the fits' BLAS calls do not run side by
+side, as on Apple Accelerate, most of those workers only waited on one
+another. Half the pool rather than all of it leaves the other half to the
+gene jobs even while fits are waiting. The order of the work is all that
+moves: each gene is still fit alone, so no number changes.
+
+`fit_all_genes` is still called once and returns every fit in the order of
+its `gene_ids`, so code that replaces it by name keeps working: a
+replacement that ignores the hook releases all its genes when it returns.
+Its warnings are raised on the thread that runs it, and its errors reach
+the caller through the gene jobs waiting on it and through the call itself.
+
+Nothing that moves a number changes. Each gene is fit alone
+(`_GENE_BATCH_WIDTH = 1`), so the order of the fits cannot change one, and
+the chunk layout, each target's draws and the collection of results by pair
+are as before. The fork backend and `n_jobs=1` run the gene fits as before.
+
+## Gene eigenvalues from the gene jobs
+
+A gene's fit reports the extreme eigenvalues of `Zt_wZ`, so a degenerate
+fit can be named without keeping `D`. The fit computed them from `mu`, `w`
+and `wZ`, and the gene's first `compute_precomputation_pieces` in a gene
+job computes the same quantities again, with the same operations on the
+same covariates, coefficients and theta, so the same bits. Under the
+default solver the complement engine therefore leaves them to that job.
+Through a second private hook in `_GENE_FIT_STATE`, `defer_conditioning`,
+`fit_all_genes` leaves them NaN and records the gene; the gene job that
+builds the gene's pieces copies the pieces' two values into the fit; and
+once every gene job is done the engine computes any gene no job built and
+raises the degenerate-fit warning that `fit_all_genes` would have raised.
+That takes a pass over the cells and a gemm per gene out of the gene fits,
+which gate the first gene jobs.
+
+The hook is the engine's alone. A direct `fit_all_genes` call, a
+structured solver run and a forked gene pool (whose jobs would set the
+values in a child process) compute the eigenvalues in the fit as before.
+Code that replaces `fit_all_genes` by name and keeps the fits it gets from
+the real one before the run ends must pop the hook first, as
+`scripts/specificity_step0.py` does before it saves. A run that fails
+after its gene fits raises its error without the warning.
+
+## Chunk processing order
+
+With more than one worker and a thread gene pool,
+`run_discovery_ntcells_complement` processes its target chunks rotated to
+start at the first chunk with more gene jobs than the mean (`_heavy_first`),
+wrapping around to the chunks before it. A chunk's gene jobs are the genes
+paired with any of its targets. Only the order in which chunks are prepared
+and tested moves: each chunk's members, its batched fit and every target's
+seed are the reference layout's, and results are collected by key, so no
+number changes. The gene piece cache and the gene fit order both read the
+rotated list, so a gene's chunk positions are processing positions.
+
+On a genomically local block the chunks late in the layout can carry two to
+three times the gene jobs of the early ones. In layout order they are
+prepared last, and the call then ends with the gene pool working through
+them after every prepare has returned. Rotated, the heavy chunks are
+prepared and tested first, the last prepares are light, and their gene jobs
+finish soon after them. Queueing every prepare up front as well was
+measured and is not used: the last prepare returned earlier, but the gene
+jobs of the heavy chunks then set the end of the call.
+
+With uniform job counts the rotation is the identity. At `n_jobs=1` and
+with forked gene workers the layout order is kept.
+
+## Null statistics in cell order
+
+A stage's null statistics are the segment sums of `stacked` over each
+resample's cells, one row of `stacked` per cell listed. Read resample by
+resample, those rows are random reads across all of `stacked`, a row of
+`p + 2` doubles at a time, and the product is bound by them.
+
+On the default CRT path (`PlacementDraws`, with numba) the stage's draws
+are grouped by cell once per target and stage reached, shared by every gene
+the target is paired with. The sampler draws them that way already, each
+cell's count and then its placements cell by cell (the exact sampler's,
+sorted by cell, which no draw lists twice), so the target keeps them as drawn and one pass over its placements keeps the stage's. The draws
+grouped by resample, which only `slice` and `_idxs` read, are built on first
+use. A stage is kept as two arrays with one entry per placement, its cell
+and its resample, in placement order, so the cells are ascending. The sums
+then walk the placements flat, in ascending cell order, and add each cell's
+row of `stacked` into the sums of the resample that lists it, which for one
+stage fit in cache. That turns the random reads into one forward pass, and a
+cell listed by several resamples is fetched once and then read from cache.
+The walk has no inner loop over a cell's placements: their number varies
+from cell to cell, so that loop's exit was mispredicted on a large share of
+cells, and a flat walk was faster for the first stage (about 1.5 placements
+a listed cell on the day0 slice) and no slower for the second (about 6).
+
+The result is bit for bit the sparse matmul's. scipy's `csr_matvecs` starts
+each row at zero and adds its cells in the order the row lists them, which
+for these draws is ascending, a repeated cell twice in a row; the cell-order
+pass adds each row's cells in that same order, since the sampler lists cells
+ascending. Without numba, and for every other kind of draws, the matmul is
+what runs.
+
+## Stage-1 cell order built once
+
+Every pair reads its target's first stage, so every gene job paired with a
+target needs that stage grouped by cell. Built lazily by whichever gene job
+gets there first, concurrent gene jobs race on the memo and several build the
+same target's stage, each a full scan of its placements. Making the others
+wait on a lock was no faster: the wait sat on the same worker where the build
+had been.
+
+On the threaded gene pool each target's stage-1 grouping is therefore its own
+job, submitted ahead of its chunk's gene jobs, so the pool's first-in,
+first-out queue starts it first. A gene job tests its targets whose grouping
+is ready first and moves one still being built to the back; it waits on a
+build only when that target is all it has left. The first grouping stored is
+the one kept, and later stages are still built on first use. A failed or
+cancelled build is redone by the gene job that needs it. Serially, under fork
+and for draws other than `PlacementDraws` nothing changes. The grouping is
+the same function on the same inputs, and results are keyed by pair, so the
+order a gene job takes its targets in moves no number.
+
+## One stage-1 pass per gene job
+
+A target's first stage reads `stacked` once from start to end in cell order,
+so a gene job of m targets read it m times. On the threaded gene pool a gene
+job instead runs the first stage of all its targets whose grouping is
+already built in one pass (`placement_first_stage_many`): it walks
+`stacked` in blocks of 4,096 cells and lets every target add the block's rows
+before moving on, so a block is fetched from memory once and reused from
+cache. Each row still gets its cells in ascending order, so the result is
+unchanged to the bit. A target whose grouping is still being built is not
+waited for: it takes the per-target path later, as do weighted targets,
+permutations and stages with no placements.
+
+Bandwidth is where it pays, so it is used only on the threaded pool and only
+for at least three targets. On 16 real gene jobs of 8 to 14 targets, with 8
+threads, the first stage took 38 ms against 55 ms one target at a time; with
+3 targets a job, 11.6 against 14.0 ms. One thread alone measured level with
+8 to 14 targets (268 against 274 ms) and about 7% slower with 3. Blocks of
+512, 2,048, 16,384 and 65,536 cells were slower than 4,096 at 8 threads, with
+`stacked` 13 columns wide.
+
+## Stage-1 counts from bounds
+
+The first stage's null statistics feed only the empirical p-value's count:
+how many fall on each side of `z_orig`. A later stage replaces them, and with
+`B3 = 0` a rejected skew-normal fit counts the second stage's values. So the
+shared pass does not need every statistic, only its side.
+
+For a resample `b`, `z_b = top / sqrt(ll - lr)` with `lr = ||sum_i D_i||^2`.
+The triangle inequality gives `lr <= H^2`, where `H = sum_i ||D_i||` over the
+resample's cells, so `|top| / sqrt(ll) <= |z_b| <= |top| / sqrt(ll - H^2)`.
+The pass therefore sums only `a`, `w` and each cell's norm `h_i` (written by
+the second pieces pass beside `stacked`), in the same cell order, so `top`
+and `ll` are the full pass's bits. A resample whose two bounds lie strictly
+on one side of `z_orig` gets `+inf` or `-inf` in place of its statistic,
+which the count treats exactly as it treats `z_b`. The lower bound holds in
+floating point as computed; the upper bound's `H^2` is inflated by `1e-8`,
+far above the rounding of sums over millions of cells, and a resample with
+`ll - H^2 <= 0` is never decided. Every other resample gets its exact 13
+sums from its own cells, added in the same order as the full pass, and so
+the full pass's statistic to the bit. The p-values are unchanged.
+
+The slack between the bounds is about `|b| p / n` of `ll`, so few resamples
+fall between them: on the day0 slice, 0.41 of 499 a pair on average, and
+none for two pairs in three. One thread, ten-target gene jobs: 51 ms
+against 70 ms for the 13-column pass, most of what remains being the walk
+over the placements (37 ms with no adds at all).
+
+The rest of a pair's first stage is compiled too. Its fold change, standard
+error and `z_orig` (`_observed_many`) and its counts (`_bound_counts_many`)
+come from one call per gene job each, in place of a few dozen numpy calls a
+pair. The sums follow numpy's own order, so the bits
+are the per-target path's: a pairwise sum (eight accumulators, blocks of 128)
+for each gathered vector and for the 11 squares, and `D[:, idx].sum(axis=1)`
+cell by cell, which is how numpy reduces the column-major array that fancy
+indexing returns. That order is numpy's choice, not a guarantee, so
+`_observed_ok` compares the compiled sums with the numpy functions once per
+process, and on any difference the gene jobs keep the per-target path. A
+pairwise sum longer than 128 values is walked with an explicit stack rather
+than by recursion: with numba 0.67 a recursive function loaded from the
+on-disk cache crashed the process. The open rows' statistics still go
+through `statistics_from_segment_sums`, since einsum's order depends on the
+CPU (it fuses multiply-adds where the CPU has them). A pair whose counts give
+`p > 0.02` is finished from the counts; one that escalates gets `n` stand-in
+null statistics with the same counts (`_counted_nulls` in
+`pipeline/discovery.py`) for `run_low_level_test_full`.
+
+On about 25 day0 slice gene jobs of 4 to 14 targets (two processes each), a
+job took 10.1 to 10.7 ms against 12.0 to 12.7 ms on one thread, and 11.2 to
+12.2 ms against 17.4 to 18.6 ms with ten threads running jobs at once. At ten
+threads the old jobs spent about 3 ms each off core, the new ones about
+0.1 ms.
+
 ## BLAS threading in the IRLS loop
 
 `glm/irls.py` runs its fits inside
@@ -96,6 +479,106 @@ Accelerate, which `threadpoolctl` cannot introspect: `threadpool_info()`
 returns `[]` and a matmul takes the same time inside and outside the context
 manager. Local benchmarks on a Mac therefore do not exercise this path while
 CI does, so any measurement of it has to name the BLAS it was taken on.
+
+## Convergence from deviance bounds
+
+Inside the binomial IRLS the deviance is read by one thing, the convergence
+test `abs(dev_new - dev_old) / (abs(dev_new) + 0.1) < eps`, and most of its
+cost is one `log1p` per cell. For a sparse response (every row's starting
+rate at most 1/64, float64 throughout, numba installed) `_fit_batch` decides
+the test from bounds instead, and computes the exact deviance only for a row
+the bounds cannot decide and for each row's last iteration, whose deviance is
+returned.
+
+The bound on `sum(log1p(-mu))` comes from the series
+`-log(1 - m) = m + m^2/2 + ...` cut after 8 terms, valid while the row's
+largest `mu` is at most 1/16 (a row above that is decided exactly). Its
+margin covers the series' tail, `max_mu^8 / (9 (1 - max_mu))` of the sum, and
+a relative `2 (n + 64 + block + n / block)` units of rounding: numpy's sum in
+any order, `log1p` within 8 ulp, the series and its blocked sum. The test is
+then evaluated on the bounds' endpoints with the same floating-point
+operations as the exact test, which are monotone, so a decision the bounds
+reach is the one the exact deviances would give. A NaN bound decides nothing.
+
+A row the bounds leave open gets both deviances exactly as before: the new one
+from this iteration's `mu`, the old one from the previous `mu`, rebuilt from
+the previous `eta` when all rows were active, because that `mu` was
+overwritten in place. Returned deviances, iteration counts, convergence flags
+and fitted values are those of the exact test. On the day0 slice's 14 target
+chunks, 1 of 1,117 decisions was left open.
+
+The Poisson IRLS (the gene fits; float64 C-ordered Y, numba installed) decides
+its test the same way. Its deviance costs a division and a `log` per cell, and
+`2 sum(y log(y / mu) - (y - mu))` splits into `sum(y log y)`, once per fit,
+minus `sum(y * eta)` and `sum(y)`, plus `sum(mu)`: a cell with `y = 0`
+contributes exactly `mu`, and where `y > 0`, `log(mu)` is `eta` within 16
+units of rounding while `exp(eta)` stays above the floor. One pass over `y`,
+`eta` and `mu` then gives the bound. Its margin covers numpy's sum of the
+cells' terms in any order, the rounding of each term (a division, `log`
+within 8 ulp, a product and two subtractions), `exp` within 8 ulp, and the
+blocked sums of the pass, with or without fused multiply-adds. A row is
+decided exactly when a cell with `y > 0` has `eta` within `1e-6` of
+`log(mu_floor)` or beyond 700 in size, when `y / mu` could leave the normal
+range, or when a `y` is negative or not finite. As for the binomial, a row the
+bounds leave open gets both deviances exactly; the previous `mu` is still in
+place, since the Poisson loop writes it after the test.
+
+## Target fits start from a subsample fit
+
+`fit_all_targets` asks for `warm_start=True`, on both solvers. With numba
+installed, every 0/1 row whose rate is at most 1/64 then starts the IRLS
+from its own logistic fit on a cell subsample instead of from its marginal
+rate: every tenth cell (`_WARM_STRIDE`) with weight 10, plus the row's
+treated cells with weight 1, a treated cell on the stride counted once. The
+subsample fit is not run to convergence: the full fit needs a start within
+the subsample's own noise, not the subsample's MLE. It takes two Newton steps
+(`_WARM_STEPS`) on every hundredth cell from the marginal rate, then two on
+every tenth from there, with no convergence test; a design with fewer than
+`100 p` hundredth cells, or whose hundredth-cell steps give no row finite
+coefficients, takes four steps on every tenth instead. The full fit
+then runs unchanged from its coefficients: the same convergence test,
+deviance bounds and `maxit`. A row whose subsample coefficients are not
+finite (a singular subsample), a denser row, and a design too small to
+subsample (fewer than `100 p` stride cells) start from the marginal rate as
+before. Each row's subsample is its own, so its start does not depend on its
+chunk-mates.
+
+It is the same estimate, ending at another iterate within the tolerance:
+fitted probabilities move by up to about `1e-6` relative, so some CRT counts
+move. On four 14-target chunks of the day0 slice the full fit took 2.00
+iterations a row against 5.88 from the marginal rate; a stride of 5 or 10 gave
+2.00, 20 gave 2.04 and 50 gave 3.00. Stopping the subsample fit early leaves
+that unchanged: on every target of the day0 slice the full fit took 2.00
+iterations a row after the two-plus-two steps or after four steps on every
+tenth cell, but about 2.9 after three steps and 3.9 after two. A target too
+small to estimate (under seven cells, with a covariate it separates) is the
+exception: four steps leave it far from its MLE, and on a synthetic 60,000-cell
+design such a row took 10 to 12 full iterations against 3 after a converged
+subsample fit and 14 to 16 from the marginal rate. The structured
+solver takes the same start, so the two solvers still agree to rounding.
+
+## Gene fits sum from X
+
+A gene fit is one response (`_GENE_BATCH_WIDTH = 1`), so on the `"outer"`
+route each of its iterations forms `X^T W X` as a matrix-vector product with
+`x_outer_flat(X)`: a read of `n * p^2` doubles for one response. With numba
+installed, `_gene_fit_job` passes `direct_sums=True`, and `_wls_sums` builds
+the upper triangle of `X^T W X` and `X^T W z` in one pass over `X`, `w` and
+`w z` instead, reading `n * (p + 2)` doubles. It runs serially inside the fit,
+holds no GIL, and sums in a fixed cell order (four cells at a time, in blocks
+of 2,048), so a result does not depend on `n_jobs`.
+
+It is the same fit rounded differently: the last bits of the coefficients,
+fitted values and `theta` move, and a gene fit with numba no longer matches
+one without it bit for bit (`have_numba` is part of the gene-fit cache's
+numeric key). The other callers keep `x_outer_flat`: the mixture assignment,
+whose fits are compared to sceptre's value for value, the NT-cells pairs, and
+the binomial target fits, which batch several responses.
+
+On an Apple M4 Max with Accelerate, over 567,690 cells and 11 covariates, one
+call took 6.3 ms against 5.3 ms for the two products it replaces, and ten
+threads running one each took 6.8 ms of wall clock against 52.6 ms: the
+products do not run side by side there, while the compiled sum does.
 
 ## Indicator columns in the IRLS
 
