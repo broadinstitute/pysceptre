@@ -38,6 +38,24 @@ Notable changes per release. Dates are the release date.
   fail, an earlier run's `trans_result.parquet` in `--out` is removed, so
   `specificity --trans` cannot read a table the summary rejects.
 
+### Changed
+
+- **The complement CRT path is faster, with the same results.** On three
+  real screens (about 360,000 cells each, macOS with Accelerate, n_jobs 10,
+  one run each) the calibration check ran about 1.6x faster, the power
+  check about 1.9x, discovery about 2.6x and `run_trans_analysis` about
+  1.15x, and every result was bit-identical to 0.6.0's; a Linux check on
+  synthetic inputs (x86-64 and aarch64) found the same. Peak memory is
+  higher: up to about 1.5x 0.6.0's in the calibration and power checks on
+  those screens. The binomial fit's
+  returned deviance can differ from 0.6.0's in its last bits; nothing
+  reads it. docs/design.md, "Convergence from deviance bounds".
+- **The Docker ignore file moved to `docker/Dockerfile.dockerignore`.** Tools
+  that read every `.*ignore` file at the repo root, such as code indexers, took
+  its `*` as their own rule and skipped the source. BuildKit applies the moved
+  file to `docker build -f docker/Dockerfile .` just as before; the legacy
+  builder does not read it and would send the whole 4.3 GB context.
+
 ## 0.6.0
 
 ### Added

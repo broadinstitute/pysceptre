@@ -480,12 +480,20 @@ then evaluated on the bounds' endpoints with the same floating-point
 operations as the exact test, which are monotone, so a decision the bounds
 reach is the one the exact deviances would give. A NaN bound decides nothing.
 
-A row the bounds leave open gets both deviances exactly as before: the new one
-from this iteration's `mu`, the old one from the previous `mu`, rebuilt from
-the previous `eta` when all rows were active, because that `mu` was
-overwritten in place. Returned deviances, iteration counts, convergence flags
-and fitted values are those of the exact test. On the day0 slice's 14 target
-chunks, 1 of 1,117 decisions was left open.
+A row the bounds leave open gets both deviances exactly: the new one from
+this iteration's `mu`, the old one from the previous `mu`, rebuilt from the
+previous `eta` when all rows were active, because that `mu` was overwritten
+in place. Returned deviances, iteration counts, convergence flags and fitted
+values are those of the exact test. On the day0 slice's 14 target chunks, 1
+of 1,117 decisions was left open.
+
+The exact binomial deviance is not summed as 0.6.0 summed it: `sum(y * eta)`
+runs over a row's nonzero cells only, so the deviance can differ from 0.6.0's
+in its last bits (by up to 5.5e-12 on the synthetic fits of the Linux check
+against 0.6.0). Nothing downstream reads the returned deviance. The
+convergence test does, so a row whose relative change lands that close to
+`eps` could stop one iteration earlier or later than in 0.6.0; no fit in that
+check, and no result on the day0, day2 and day4 screens, did.
 
 The Poisson IRLS (the gene fits; float64 C-ordered Y, numba installed) decides
 its test the same way. Its deviance costs a division and a `log` per cell, and
