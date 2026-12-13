@@ -623,6 +623,9 @@ class GeneFitCache:
             rows = list(range(len(gene_ids))) if rows is None else list(rows)
             missing = [(g, r) for g, r in zip(gene_ids, rows, strict=True) if g not in self.fits]
             if missing:
+                # The engine's hook would leave the eigenvalues to its gene jobs,
+                # after `save`; docs/design.md, "Gene eigenvalues from the gene jobs".
+                discovery._GENE_FIT_STATE.pop("defer_conditioning", None)
                 fresh = original(
                     response_matrix,
                     [g for g, _ in missing],

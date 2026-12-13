@@ -1013,7 +1013,7 @@ you tuned `n_jobs` down for the CRT on the old advice, undo it.
 
 **Memory rises with workers and with pipeline depth, not with
 `chunk_memory_gb`.** Each worker holds one gene's working arrays and the
-pipeline holds `_PREFETCH_DEPTH` chunks of draws, so peak tracks those two;
+pipeline holds a chunk of draws per worker, at least three, so peak tracks those two;
 the chunk budget is a weaker lever than it looks. Raising it from 1 GB to
 8 GB buys 13% on the CRT for 2.3x the memory, and past that it gets
 *slower* -- 16 GB ran 369 s against 8 GB's 353 s. Leave it alone unless you

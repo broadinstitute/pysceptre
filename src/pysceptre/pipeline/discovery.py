@@ -33,7 +33,8 @@ import sys
 import threading
 import warnings
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import partial
 
@@ -42,7 +43,7 @@ import pandas as pd
 from scipy import sparse
 
 from ..crt.permutations import nested_permutation_draws, permutation_draws
-from ..crt.sampler import crt_index_sampler
+from ..crt.sampler import crt_index_sampler, crt_placements
 from ..glm.design import (
     StructuredDesign,
     redundant_columns,
@@ -54,22 +55,27 @@ from ..glm.irls import (
     fit_binomial_glm_structured,
     fit_poisson_glm_batch,
     fit_poisson_glm_structured,
+    fitted_values_only,
     one_blas_thread,
     structured_linear_predictor,
     structured_normal_equations,
     warm_compiled_sums,
     x_outer_flat,
+    x_outer_triu,
 )
 from ..glm.nb_theta import estimate_theta
 from ..precompute.pieces import compute_precomputation_pieces
-from ..test_statistic.resampling import PairResult, run_low_level_test_full
+from ..test_statistic.empirical_p import empirical_p_from_counts
+from ..test_statistic.resampling import P_THRESH, PairResult, run_low_level_test_full
 from ..test_statistic.score_stat import (
     FirstStagePermutationDraws,
     ListDraws,
     PermutationPrefixSums,
     PermutationSliceDraws,
+    PlacementDraws,
     StagedDraws,
     WeightedListDraws,
+    placement_first_stage_many,
     prefix_scan_pays,
     stack_pieces,
 )
@@ -177,6 +183,10 @@ class GenePrecomputation:
     there is nothing to be gained by spilling them to parquet, zarr or a
     memmap -- recomputation wins outright, and holding them cost 10.5 MB per
     gene (2.56 GB for a 244-gene analysis, 405 GB genome-wide).
+
+    The complement engine does keep some genes' pieces between the target
+    chunks that test them, within a byte cap (`_GenePieceCache`); nothing is
+    retained here. docs/design.md, "Gene pieces across target chunks".
     """
 
     fitted_coefs: np.ndarray
@@ -186,8 +196,9 @@ class GenePrecomputation:
     theta_method: int = 1
     theta_clamped: bool = False
     glm_converged: bool = True
-    # Conditioning of Zt_wZ, kept from the fit so degeneracy can still be
-    # reported without retaining D itself.
+    # Conditioning of Zt_wZ, kept so degeneracy can still be reported without
+    # retaining D itself. The complement engine may fill it after the fit;
+    # docs/design.md, "Gene eigenvalues from the gene jobs".
     min_eigenvalue: float = float("nan")
     max_eigenvalue: float = float("nan")
     n_covariates: int = 0
@@ -295,6 +306,7 @@ def _gene_fit_job(job: tuple[int, list[str], list[int]]) -> dict[str, GenePrecom
     dfr = st["dfr"]
     xo = st["x_outer_flat"]
     design = st.get("design")
+    deferred = st.get("deferred")
     n_cells = covariate_matrix.shape[0]
 
     contiguous = chunk_rows == list(range(chunk_rows[0], chunk_rows[0] + len(chunk_rows)))
@@ -323,12 +335,14 @@ def _gene_fit_job(job: tuple[int, list[str], list[int]]) -> dict[str, GenePrecom
         theta_est, method = estimate_theta(y=y_j, mu=fitted[j], dfr=dfr)
         lo, hi = _THETA_BOUNDS
         theta = max(min(theta_est, hi), lo)
-        if design is None:
-            # Built here only to read off the conditioning diagnostics, then
-            # dropped -- see GenePrecomputation. It is rebuilt per gene per
-            # target chunk in run_discovery_ntcells_complement.
-            pieces = compute_precomputation_pieces(y_j, covariate_matrix, coefs[j], theta)
-            min_ev, max_ev, n_cov = pieces.min_eigenvalue, pieces.max_eigenvalue, pieces.D.shape[0]
+        if deferred is not None:
+            # Filled by the caller; docs/design.md, "Gene eigenvalues from the gene jobs".
+            min_ev = max_ev = float("nan")
+            deferred.add(gene_id)
+            n_cov = covariate_matrix.shape[1]
+        elif design is None:
+            min_ev, max_ev = _outer_conditioning(covariate_matrix, coefs[j], theta)
+            n_cov = covariate_matrix.shape[1]
         else:
             min_ev, max_ev = _structured_conditioning(design, coefs[j], theta)
             n_cov = design.p
@@ -343,6 +357,18 @@ def _gene_fit_job(job: tuple[int, list[str], list[int]]) -> dict[str, GenePrecom
             n_covariates=n_cov,
         )
     return out
+
+
+def _outer_conditioning(
+    covariate_matrix: np.ndarray, coefs: np.ndarray, theta: float
+) -> tuple[float, float]:
+    """Extreme eigenvalues of `Zt_wZ` under the negative-binomial weights,
+    computed as `compute_precomputation_pieces` does, without building `D`."""
+    mu = np.exp(covariate_matrix @ coefs)
+    w = mu / (1 + mu / theta)
+    wZ = w[:, None] * covariate_matrix
+    eigvals = np.linalg.eigvalsh(covariate_matrix.T @ wZ)
+    return float(eigvals[0]), float(eigvals[-1])
 
 
 def _structured_conditioning(
@@ -420,6 +446,12 @@ def fit_all_genes(
         (start, gene_ids[start : start + chunk], rows[start : start + chunk])
         for start in range(0, len(gene_ids), chunk)
     ]
+    # A private hook `_run_target_chunks` sets to run the fits on its gene pool;
+    # docs/design.md, "Gene jobs as their genes are fit".
+    run_jobs = _GENE_FIT_STATE.pop("run_jobs", None) or partial(_map_jobs, n_jobs=n_jobs)
+    # Another private hook, the complement engine's; docs/design.md, "Gene
+    # eigenvalues from the gene jobs".
+    deferred = _GENE_FIT_STATE.pop("defer_conditioning", None) if design is None else None
     _GENE_FIT_STATE.update(
         response_matrix=response_matrix,
         covariate_matrix=covariate_matrix,
@@ -429,15 +461,17 @@ def fit_all_genes(
         # threads, so it crosses no boundary either way.
         x_outer_flat=None if design is not None else x_outer_flat_shared,
         design=design,
+        deferred=deferred,
     )
     out: dict[str, GenePrecomputation] = {}
     try:
-        for produced in _map_jobs(_gene_fit_job, jobs, n_jobs):
+        for produced in run_jobs(_gene_fit_job, jobs):
             out.update(produced)
     finally:
         _GENE_FIT_STATE.clear()
 
-    _warn_about_degenerate_gene_fits(out)
+    if deferred is None:
+        _warn_about_degenerate_gene_fits(out)
     return out
 
 
@@ -584,7 +618,7 @@ def resolve_entropy(seed) -> int:
 
 
 # Keyed by a per-call token, not a single shared slot. `fit_all_targets` runs
-# concurrently now -- `_PREFETCH_DEPTH` chunks are prepared at once -- and a
+# concurrently now -- several chunks are prepared at once -- and a
 # single slot meant one call's `finally: clear()` deleted another's inputs
 # mid-flight, which surfaced as `KeyError` on a target id. The dict still
 # lives at module scope so a forked child inherits it without copying.
@@ -662,10 +696,23 @@ def _target_draw_job(job: tuple[int, int, str]) -> tuple[str, TargetPrecomputati
         weights = None
     if perms is None:
         rng = np.random.default_rng(target_seed_sequence(st["seed"], target_id))
-        synthetic_idxs = crt_index_sampler(fitted_probabilities, st["B_total"], rng, len(trt_idxs))
-        if weights is None:
+        # Unweighted fast-routed draws are kept as the sampler drew them; same draws.
+        placements = (
+            crt_placements(fitted_probabilities, st["B_total"], rng, len(trt_idxs))
+            if weights is None
+            else None
+        )
+        if placements is not None:
+            draws = PlacementDraws(*placements, st["n_cells"], st["B_total"])
+        elif weights is None:
+            synthetic_idxs = crt_index_sampler(
+                fitted_probabilities, st["B_total"], rng, len(trt_idxs)
+            )
             draws = ListDraws(synthetic_idxs, st["n_cells"])
         else:
+            synthetic_idxs = crt_index_sampler(
+                fitted_probabilities, st["B_total"], rng, len(trt_idxs)
+            )
             # The dose test: each placed cell takes a weight drawn from the target's own
             # weights within its propensity quartile, per stage reached, from a seed taken
             # after the index draws so those match sceptre's; a constant weight draws
@@ -767,13 +814,18 @@ def fit_all_targets(
                 with ThreadPoolExecutor(max_workers=workers) as ex:
                     list(ex.map(fit_one, range(len(target_ids))))
     elif permutations is None:
-        # Target-major, matching the gene fit and glm/irls.py's convention.
-        Y = np.zeros((len(target_ids), n_cells))
-        for k, target_id in enumerate(target_ids):
-            Y[k, grna_target_cells[target_id]] = 1.0
-        fitted_values = fit_binomial_glm_batch(
-            covariate_matrix, Y, X_outer_flat=x_outer_flat_shared
-        ).fitted_values
+        # Target-major, matching the gene fit and glm/irls.py's convention; sparse,
+        # so the fit reads each target's cells rather than a dense indicator.
+        cells = [np.unique(grna_target_cells[t]) for t in target_ids]
+        indptr = np.cumsum([0] + [c.size for c in cells])
+        Y = sparse.csr_matrix(
+            (np.ones(indptr[-1]), np.concatenate([np.empty(0, np.int64), *cells]), indptr),
+            shape=(len(target_ids), n_cells),
+        )
+        with fitted_values_only():
+            fitted_values = fit_binomial_glm_batch(
+                covariate_matrix, Y, X_outer_flat=x_outer_flat_shared
+            ).fitted_values
 
     # The draws parallelize now that each target seeds from its own name --
     # under a shared generator the order of consumption was the answer, so
@@ -798,12 +850,13 @@ def fit_all_targets(
         n_cells=n_cells,
     )
     out: dict[str, TargetPrecomputation] = {}
+    jobs = [(token, k, t) for k, t in enumerate(target_ids)]
+    pool = getattr(_DRAW_POOL, "pool", None)
     try:
-        for target_id, precomp in _map_jobs(
-            _target_draw_job,
-            [(token, k, t) for k, t in enumerate(target_ids)],
-            n_jobs,
-            backend="thread",
+        for target_id, precomp in (
+            pool.map(_target_draw_job, jobs)
+            if pool is not None
+            else _map_jobs(_target_draw_job, jobs, n_jobs, backend="thread")
         ):
             out[target_id] = precomp
     finally:
@@ -812,6 +865,10 @@ def fit_all_targets(
 
 
 _DEFAULT_TARGET_CHUNK_SIZE = 200
+
+# A draw pool `run_discovery_ntcells_complement` lends the prepare thread that
+# calls `fit_all_targets`; docs/design.md, "Target prepares before the gene fits".
+_DRAW_POOL = threading.local()
 
 # How many chunks of target state to prepare ahead of the one being tested.
 #
@@ -822,9 +879,70 @@ _DEFAULT_TARGET_CHUNK_SIZE = 200
 # efficient batched call, so running several concurrently does scale --
 # measured on eight chunk-fits: 1.78x at two, 2.24x at three, 2.71x at four.
 #
-# Three recovers most of that while holding three chunks of draws instead of
-# one. Depth 1 is the previous behaviour, and 0 disables prefetching.
+# The NT-cells path prepares three at once. The complement path prepares
+# `max(_PREFETCH_DEPTH, n_jobs)`, see `_prefetch_depth`. Depth 1 is the
+# previous behaviour, and 0 disables prefetching.
 _PREFETCH_DEPTH = 3
+
+# Prepares queued beyond the running ones, so a prepare thread starts the
+# next chunk as soon as it finishes one; docs/design.md, "Target prepares
+# before the gene fits".
+_PREFETCH_EXTRA = 2
+
+# On the complement CRT path, the bytes of prepared-but-untested chunks are
+# kept within this multiple of `chunk_memory_gb`; docs/design.md, "Prepares
+# within a byte budget".
+_PREFETCH_BUDGET_FACTOR = 5.0
+
+
+def _prepared_bytes(prepared: dict) -> int:
+    """Bytes of the arrays a prepared chunk holds, its fitted probabilities and
+    draws, each underlying buffer counted once."""
+    seen: set = set()
+
+    def walk(x) -> int:
+        if isinstance(x, np.ndarray):
+            while isinstance(x.base, np.ndarray):
+                x = x.base
+            if id(x) in seen:
+                return 0
+            seen.add(id(x))
+            return x.nbytes
+        if isinstance(x, (list, tuple)):
+            return sum(walk(v) for v in x)
+        if isinstance(x, dict):
+            return sum(walk(v) for v in x.values())
+        return sum(
+            walk(getattr(x, s))
+            for c in type(x).__mro__
+            for s in getattr(c, "__slots__", ())
+            if hasattr(x, s)
+        )
+
+    return sum(walk(p.fitted_probabilities) + walk(p.draws) for p in prepared.values())
+
+
+def _heavy_first(chunks: list[list[str]], pairs_by_gene: dict[str, list[str]]) -> list[list[str]]:
+    """`chunks` rotated to start at the first one with more gene jobs than the mean.
+
+    A chunk's gene jobs are the genes paired with any of its targets. With
+    uniform job counts the order is unchanged.
+    """
+    if len(chunks) < 2:
+        return chunks
+    chunk_of = {t: i for i, ids in enumerate(chunks) for t in ids}
+    n_jobs = np.zeros(len(chunks))
+    for ts in pairs_by_gene.values():
+        n_jobs[list({chunk_of[t] for t in ts if t in chunk_of})] += 1
+    start = int(np.argmax(n_jobs > n_jobs.mean()))
+    return chunks[start:] + chunks[:start]
+
+
+def _prefetch_depth(default: int) -> int:
+    """Chunk prepares to run at once: `PYSCEPTRE_PREFETCH_DEPTH` if set, else `default`."""
+    d = os.environ.get("PYSCEPTRE_PREFETCH_DEPTH", "")
+    return int(d) if d.isdigit() and int(d) > 0 else default
+
 
 # Above this many chunks, the per-chunk gene pool uses threads even where the
 # platform default is processes.
@@ -1044,10 +1162,87 @@ def chunk_layout_hash(chunks: list[list[str]]) -> str:
 _WORKER_STATE: dict = {}
 
 
+# The gene piece cache's cap, in units of `chunk_memory_gb`; docs/design.md,
+# "Gene pieces across target chunks".
+_PIECE_CACHE_CAP_FACTOR = 2.0
+
+
+class _GenePieceCache:
+    """Each gene's response row, `mu` and stacked pieces, kept between the
+    target chunks that test it.
+
+    `chunks_of` maps a gene to the ascending processing positions of the
+    chunks that test it. `get` must be called once per gene per chunk, in
+    processing order; it drops
+    an entry its gene's last chunk has read. `put` keeps an entry only while a
+    later chunk will read it and its bytes fit `cap_bytes`, evicting the entry
+    read furthest ahead, or keeping none when that is the new one. Thread-safe;
+    two chunks' jobs for one gene may overlap, which costs a build, not a
+    result, and the later `put` of such a gene is ignored. docs/design.md,
+    "Gene pieces across target chunks".
+    """
+
+    def __init__(self, chunks_of: dict[str, list[int]], cap_bytes: float):
+        self._chunks_of = chunks_of
+        self._read = dict.fromkeys(chunks_of, 0)
+        self._cap = cap_bytes
+        self._entries: dict[str, tuple] = {}
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def _next_chunk(self, gene_id: str) -> int | None:
+        later = self._chunks_of[gene_id][self._read[gene_id] :]
+        return later[0] if later else None
+
+    def get(self, gene_id: str) -> tuple | None:
+        with self._lock:
+            self._read[gene_id] += 1
+            if self._next_chunk(gene_id) is not None:
+                return self._entries.get(gene_id)
+            entry = self._entries.pop(gene_id, None)
+            if entry is not None:
+                self._bytes -= sum(x.nbytes for x in entry)
+            return entry
+
+    def put(self, gene_id: str, entry: tuple) -> None:
+        size = sum(x.nbytes for x in entry)
+        with self._lock:
+            nxt = self._next_chunk(gene_id)
+            # A gene built twice by overlapping chunks is kept and counted once.
+            if nxt is None or size > self._cap or gene_id in self._entries:
+                return
+            while self._bytes + size > self._cap:
+                far = max(self._entries, key=self._next_chunk)
+                if self._next_chunk(far) <= nxt:
+                    return
+                self._bytes -= sum(x.nbytes for x in self._entries.pop(far))
+            self._entries[gene_id] = entry
+            self._bytes += size
+
+
 def _prefix_nulls(prefix: PermutationPrefixSums, n_trt: int, lo: int, hi: int):
     """Adapter so the per-target closure stays picklable under the process
     backend, where a lambda over the loop variable would not be."""
     return prefix.statistics(lo, hi, n_trt)
+
+
+# Fewest targets a gene job sweeps `stacked` for at once; docs/design.md,
+# "One stage-1 pass per gene job".
+_SHARED_PASS_MIN_TARGETS = 3
+
+
+def _first_stage_nulls(first: np.ndarray, B1: int, lo: int, hi: int):
+    """A target's stage-1 null statistics from its gene job's shared pass, for `[0, B1)` only."""
+    return first if (lo, hi) == (0, B1) else None
+
+
+def _counted_nulls(left: int, right: int, tie: int, z: float, n: int) -> np.ndarray:
+    """`n` null statistics that `compute_empirical_p_value` counts as `left`, `right` and `tie` against `z`."""
+    out = np.full(n, np.nan)
+    out[: left - tie] = -np.inf
+    out[left - tie : left + right - 2 * tie] = np.inf
+    out[left + right - 2 * tie : left + right - tie] = z
+    return out
 
 
 def _gene_job(job: tuple[str, list[str]]) -> dict[tuple[str, str], dict]:
@@ -1060,13 +1255,29 @@ def _gene_job(job: tuple[str, list[str]]) -> dict[tuple[str, str], dict]:
     """
     gene_id, targets_here = job
     st = _WORKER_STATE
-    gene = st["gene_precomps"][gene_id]
-    y = _get_row(st["response_matrix"], st["gene_row_index"][gene_id])
-    pieces = compute_precomputation_pieces(y, st["covariate_matrix"], gene.fitted_coefs, gene.theta)
-    # a, w and D all need the same per-resample segment sums, so stacking them
-    # once per gene lets each of that gene's pairs get all three from a single
-    # matmul.
-    stacked = stack_pieces(pieces.a, pieces.w, pieces.D)
+    cache = st["piece_cache"]
+    cached = None if cache is None else cache.get(gene_id)
+    if cached is None:
+        gene = st["gene_precomps"][gene_id]
+        y = _get_row(st["response_matrix"], st["gene_row_index"][gene_id])
+        pieces = compute_precomputation_pieces(
+            y, st["covariate_matrix"], gene.fitted_coefs, gene.theta
+        )
+        if gene_id in st.get("deferred_conditioning", ()):
+            gene.min_eigenvalue = pieces.min_eigenvalue
+            gene.max_eigenvalue = pieces.max_eigenvalue
+        # a, w and D all need the same per-resample segment sums, so stacking
+        # them once per gene lets each of that gene's pairs get all three from
+        # a single matmul.
+        stacked = stack_pieces(pieces.a, pieces.w, pieces.D)
+        mu = pieces.mu
+        h = pieces.h
+        if cache is not None:
+            cache.put(gene_id, (y, mu, stacked, h))
+    else:
+        y, mu, stacked, h = cached
+    # Views into `stacked`, read the same way on a hit and a miss.
+    a, w, D = stacked[:, 0], stacked[:, 1], stacked[:, 2:].T
 
     # Permutations share their draws across targets, so this gene's segment
     # sums for *every* target are one prefix scan along those shared rows --
@@ -1081,19 +1292,50 @@ def _gene_job(job: tuple[str, list[str]]) -> dict[tuple[str, str], dict]:
         if prefix_scan_pays(demand, perms.shape[1]):
             prefix = PermutationPrefixSums(stacked, perms)
 
+    # On the threaded gene pool, the first stage of every target already grouped by
+    # cell in one pass over `stacked`; docs/design.md, "One stage-1 pass per gene job".
+    first: dict = {}
+    if perms is None and st.get("shared_first_stage") and st["B1"]:
+        precomps = [st["target_precomps"][t] for t in targets_here]
+        got = placement_first_stage_many(
+            [p.draws if p.trt_weights is None and len(p.trt_idxs) else None for p in precomps],
+            [p.trt_idxs for p in precomps],
+            y,
+            mu,
+            stacked,
+            h,
+            st["B1"],
+            _SHARED_PASS_MIN_TARGETS,
+        )
+        first = {t: g for t, g in zip(targets_here, got, strict=True) if g is not None}
+
     out: dict[tuple[str, str], dict] = {}
-    for target_id in targets_here:
+    todo = list(targets_here)
+    while todo:
+        # A target whose stage-1 build is still running goes last; docs/design.md,
+        # "Stage-1 cell order built once".
+        i = next((i for i, t in enumerate(todo) if _stage1_ready(st, t)), 0)
+        target_id = todo.pop(i)
         target = st["target_precomps"][target_id]
         null_fn = None
         if prefix is not None:
             n_trt = len(target.trt_idxs)
             null_fn = partial(_prefix_nulls, prefix, n_trt)
+        elif target_id in first:
+            fc, se, z, left, right, tie, n = first[target_id]
+            p = empirical_p_from_counts(left, right, n, st["side_code"])
+            if p > P_THRESH:
+                # Stage 1 decides the pair, as `run_low_level_test_full` would.
+                result = PairResult(p, z, fc, se, 1, None)
+                out[(gene_id, target_id)] = _result_row(gene_id, target_id, result)
+                continue
+            null_fn = partial(_first_stage_nulls, _counted_nulls(left, right, tie, z, n), st["B1"])
         result = run_low_level_test_full(
             y=y,
-            mu=pieces.mu,
-            a=pieces.a,
-            w=pieces.w,
-            D=pieces.D,
+            mu=mu,
+            a=a,
+            w=w,
+            D=D,
             trt_idxs=target.trt_idxs,
             synthetic_idxs=target.draws,
             stacked=stacked,
@@ -1107,6 +1349,12 @@ def _gene_job(job: tuple[str, list[str]]) -> dict[tuple[str, str], dict]:
         )
         out[(gene_id, target_id)] = _result_row(gene_id, target_id, result)
     return out
+
+
+def _stage1_ready(st: dict, target_id: str) -> bool:
+    """False while a build of the target's stage-1 by-cell arrays is still running."""
+    ready = getattr(st["target_precomps"][target_id].draws, "cells_ready", None)
+    return ready is None or ready(0, st["B1"])
 
 
 _RESULT_COLUMNS = [
@@ -1399,22 +1647,8 @@ def run_discovery_ntcells_complement(
     # chunk-mates; see docs/design.md, "Indicator columns in the IRLS".
     design = _design_for(glm_solver, covariate_matrix)
     shared_x_outer = None if design is not None else x_outer_flat(covariate_matrix)
-
-    gene_precomps = fit_all_genes(
-        response_matrix,
-        needed_gene_ids,
-        covariate_matrix,
-        x_outer_flat_shared=shared_x_outer,
-        design=design,
-        # One gene per BLAS call, so a fit depends on nothing but that gene.
-        # See `_GENE_BATCH_WIDTH`. The caller's `chunk_memory_gb` governs
-        # target chunking only, which is result-neutral under
-        # glm_solver="structured" and can move last bits under "outer".
-        chunk_memory_gb=_GENE_CHUNK_MEMORY_GB,
-        gene_rows=needed_gene_rows,
-        batch_width=_GENE_BATCH_WIDTH,
-        n_jobs=n_jobs,
-    )
+    # The target fits read half of it; see `glm.irls.x_outer_triu`.
+    shared_x_triu = None if design is not None else x_outer_triu(covariate_matrix)
 
     pairs_by_target = {
         target_id: group for target_id, group in pairs.groupby("grna_target", observed=True)
@@ -1516,6 +1750,31 @@ def run_discovery_ntcells_complement(
     for gene_id, group in pairs.groupby("response_id", observed=True):
         pairs_by_gene[str(gene_id)] = list(group["grna_target"])
 
+    # A gene's pieces are kept between the chunks that test it, within twice
+    # `chunk_memory_gb` on top of the chunk budget, unless the gene jobs run
+    # in forked processes, which would each hold a copy. docs/design.md,
+    # "Gene pieces across target chunks".
+    forked = (
+        resolve_n_jobs(n_jobs) > 1
+        and (gene_job_backend(len(chunks)) or parallel_backend()) == "fork"
+    )
+    # With a thread gene pool, heavy chunks first; membership is untouched.
+    # docs/design.md, "Chunk processing order".
+    if resolve_n_jobs(n_jobs) > 1 and not forked:
+        chunks = _heavy_first(chunks, pairs_by_gene)
+    chunk_of = {t: i for i, ids in enumerate(chunks) for t in ids}
+    piece_cache = (
+        None
+        if forked
+        else _GenePieceCache(
+            {
+                g: sorted({chunk_of[t] for t in ts if t in chunk_of})
+                for g, ts in pairs_by_gene.items()
+            },
+            _PIECE_CACHE_CAP_FACTOR * chunk_memory_gb * 1e9,
+        )
+    )
+
     # **A chunk's targets are prepared while the previous chunk's genes are
     # still being tested.** `fit_all_targets` runs the batched logistic fit in
     # this process, not in the worker pool, so with it inline every chunk
@@ -1539,61 +1798,251 @@ def run_discovery_ntcells_complement(
     # target seeds from its own name (`target_seed_sequence`), so preparing a
     # chunk earlier cannot change what it draws.
     #
-    # The cost is the prepared chunks alive beside the one under test, so peak
-    # memory carries up to `_PREFETCH_DEPTH + 1` chunks rather than one.
-    prep_draw_jobs = max(1, resolve_n_jobs(n_jobs) // max(1, _PREFETCH_DEPTH))
+    # The cost is the prepared chunks alive beside the ones under test, so peak
+    # memory carries up to `depth + _PREFETCH_EXTRA` prepared chunks plus the
+    # two whose genes are in flight, rather than one. On the CRT path their
+    # bytes are also held within `_PREFETCH_BUDGET_FACTOR * chunk_memory_gb`:
+    # a running prepare is charged its fit's working arrays plus its draws, a
+    # finished one what it holds; docs/design.md, "Prepares within a byte
+    # budget".
+    #
+    # One prepare per worker, never fewer than `_PREFETCH_DEPTH`; on the CRT
+    # path their draws share one pool of `n_jobs` threads, otherwise each
+    # prepare draws on `n_jobs` split among the prepares that actually run;
+    # docs/design.md, "Target prepares before the gene fits".
+    depth = _prefetch_depth(max(_PREFETCH_DEPTH, resolve_n_jobs(n_jobs)))
+    lanes = min(depth, len(chunks) - 1)
+    prep_draw_jobs = max(1, resolve_n_jobs(n_jobs) // max(_PREFETCH_DEPTH, lanes))
+    draw_pool = (
+        ThreadPoolExecutor(max_workers=resolve_n_jobs(n_jobs))
+        if permutations is None and lanes > 0 and resolve_n_jobs(n_jobs) > 1
+        else None
+    )
 
     def _prepare(ids: list[str]) -> dict[str, TargetPrecomputation]:
-        return fit_all_targets(
-            {t: grna_target_cells[t] for t in ids},
+        _DRAW_POOL.pool = draw_pool
+        try:
+            return fit_all_targets(
+                {t: grna_target_cells[t] for t in ids},
+                covariate_matrix,
+                grna_target_weights=None
+                if grna_target_weights is None
+                else {t: grna_target_weights[t] for t in ids},
+                B1=B1,
+                B2=B2,
+                B3=B3,
+                seed=entropy,
+                # Divided by the prepares that run at once, so a full `n_jobs`
+                # each would not ask for that multiple of the machine. Without
+                # `draw_pool` it is the prepare's draw threads.
+                n_jobs=prep_draw_jobs,
+                permutations=permutations,
+                x_outer_flat_shared=shared_x_triu,
+                design=design,
+            )
+        finally:
+            _DRAW_POOL.pool = None
+
+    fit_bytes = irls_bytes_per_column(covariate_matrix.shape[0])
+    # Draw bytes per target: estimated until a chunk is prepared, then measured.
+    draw_bytes: list = [None]
+
+    def _chunk_bytes(ids: list[str], prepared: dict | None) -> float:
+        if prepared is not None:
+            held = _prepared_bytes(prepared)
+            draw_bytes[0] = held / max(1, len(prepared))
+            return held
+        per_draw = draw_bytes[0]
+        if per_draw is None:
+            per_draw = _draw_bytes_per_target(
+                B1 + B2 + B3, [len(grna_target_cells[t]) for t in ids]
+            )
+        return len(ids) * (fit_bytes + per_draw)
+
+    # The genes whose eigenvalues the gene jobs fill in place of the fit, and
+    # the fits; docs/design.md, "Gene eigenvalues from the gene jobs".
+    deferred: set = set()
+    gene_precomps: dict = {}
+
+    # Called by `_run_target_chunks` once the first prepares are submitted, so
+    # they overlap the gene fits; docs/design.md, "Target prepares before the
+    # gene fits".
+    def _gene_fits() -> dict:
+        if design is None and not forked:
+            _GENE_FIT_STATE["defer_conditioning"] = deferred
+        try:
+            gene_precomps.update(_fit_genes())
+        finally:
+            _GENE_FIT_STATE.pop("defer_conditioning", None)
+        return gene_precomps
+
+    def _fit_genes() -> dict:
+        return fit_all_genes(
+            response_matrix,
+            needed_gene_ids,
             covariate_matrix,
-            grna_target_weights=None
-            if grna_target_weights is None
-            else {t: grna_target_weights[t] for t in ids},
-            B1=B1,
-            B2=B2,
-            B3=B3,
-            seed=entropy,
-            # Divided by the pipeline depth: `_PREFETCH_DEPTH` prepares run
-            # at once, so a full `n_jobs` each would ask for that multiple of
-            # the machine. The draws inside a prepare are the only part that
-            # maps, and they are a small share of it.
-            n_jobs=prep_draw_jobs,
-            permutations=permutations,
             x_outer_flat_shared=shared_x_outer,
             design=design,
+            # One gene per BLAS call, so a fit depends on nothing but that gene.
+            # See `_GENE_BATCH_WIDTH`. The caller's `chunk_memory_gb` governs
+            # target chunking only, which is result-neutral under
+            # glm_solver="structured" and can move last bits under "outer".
+            chunk_memory_gb=_GENE_CHUNK_MEMORY_GB,
+            gene_rows=needed_gene_rows,
+            batch_width=_GENE_BATCH_WIDTH,
+            n_jobs=n_jobs,
         )
 
-    rows = _run_target_chunks(
-        chunks,
-        _prepare,
-        _gene_job,
-        pairs_by_gene,
-        dict(
-            response_matrix=response_matrix,
-            covariate_matrix=covariate_matrix,
-            gene_precomps=gene_precomps,
-            permutations=permutations,
-            gene_row_index=gene_row_index,
-            B1=B1,
-            B2=B2,
-            B3=B3,
-            fit_parametric_curve=fit_parametric_curve,
-            side_code=side_code,
-        ),
-        n_jobs,
+    shared_state = dict(
+        response_matrix=response_matrix,
+        covariate_matrix=covariate_matrix,
+        permutations=permutations,
+        gene_row_index=gene_row_index,
+        piece_cache=piece_cache,
+        deferred_conditioning=deferred,
+        B1=B1,
+        B2=B2,
+        B3=B3,
+        fit_parametric_curve=fit_parametric_curve,
+        side_code=side_code,
     )
+    try:
+        rows = _run_target_chunks(
+            chunks,
+            _prepare,
+            _gene_job,
+            pairs_by_gene,
+            shared_state,
+            n_jobs,
+            depth=depth,
+            gene_fits=_gene_fits,
+            budget=None
+            if permutations is not None
+            else (_PREFETCH_BUDGET_FACTOR * chunk_memory_gb * 1e9, _chunk_bytes),
+        )
+    finally:
+        if draw_pool is not None:
+            draw_pool.shutdown(wait=False, cancel_futures=True)
+    if deferred:
+        for gene_id in deferred:
+            gene = gene_precomps[gene_id]
+            if np.isnan(gene.max_eigenvalue):
+                gene.min_eigenvalue, gene.max_eigenvalue = _outer_conditioning(
+                    covariate_matrix, gene.fitted_coefs, gene.theta
+                )
+        _warn_about_degenerate_gene_fits(gene_precomps)
     # Emit in the original target-major order, so inverting the loops above is
     # not observable in the output.
     untested = PairResult(np.nan, np.nan, np.nan, np.nan, np.nan, None)
+    # Each target's genes in pair order, as its `pairs_by_target` group lists them.
+    target_genes: dict = {}
+    for gene_id, target_id in zip(
+        pairs["response_id"].tolist(), pairs["grna_target"].tolist(), strict=True
+    ):
+        target_genes.setdefault(target_id, []).append(gene_id)
     ordered = [
-        _result_row(row.response_id, target_id, untested)
+        _result_row(gene_id, target_id, untested)
         if target_id in spanned
-        else rows[(row.response_id, target_id)]
+        else rows[(gene_id, target_id)]
         for target_id in target_ids_needed
-        for row in pairs_by_target[target_id].itertuples(index=False)
+        for gene_id in target_genes[target_id]
     ]
     return pd.DataFrame(ordered, columns=_RESULT_COLUMNS)
+
+
+class _GeneFitGate:
+    """Runs the gene fits on the gene pool and holds each gene job until its
+    gene is fit.
+
+    `run(gene_fits)` calls `gene_fits` with a hook in `_GENE_FIT_STATE` that
+    `fit_all_genes` uses to submit its fits to `pool` in `rank` order
+    (lowest first), at most `width` queued or running at a time, and adds
+    each gene's fit to `fits` as it finishes. When
+    the call returns, every gene in its dict is released, so a replacement
+    `fit_all_genes` without the hook still works. `submit(fn, job)` returns a
+    future for `fn(job)`, run on `pool` once gene `job[0]` is released; if the
+    call raised, that future holds its error. docs/design.md, "Gene jobs as
+    their genes are fit".
+    """
+
+    def __init__(self, pool: ThreadPoolExecutor, rank: dict[str, int], width: int):
+        self.pool, self.rank, self.width = pool, rank, width
+        self.fits: dict = {}
+        self.lock = threading.Lock()
+        self.waiting: dict[str, list] = {}
+        self.done = False
+        self.error: BaseException | None = None
+
+    def submit(self, fn, job) -> Future:
+        with self.lock:
+            if job[0] not in self.fits and not self.done:
+                held: Future = Future()
+                self.waiting.setdefault(job[0], []).append((fn, job, held))
+                return held
+            error = self.error
+        if error is None:
+            return self.pool.submit(fn, job)
+        failed: Future = Future()
+        failed.set_exception(error)
+        return failed
+
+    def run(self, gene_fits: Callable[[], dict]) -> dict:
+        _GENE_FIT_STATE["run_jobs"] = self._run_jobs
+        try:
+            out = gene_fits()
+        except BaseException as e:
+            self._release({}, error=e, final=True)
+            raise
+        finally:
+            _GENE_FIT_STATE.pop("run_jobs", None)
+        self._release(out, final=True)
+        return out
+
+    def _run_jobs(self, fn, jobs: list) -> list:
+        # At most `width` fits queued or running, so gene jobs queue ahead of
+        # the fits not yet submitted; docs/design.md, "Gene jobs as their
+        # genes are fit".
+        slots = threading.Semaphore(self.width)
+
+        def done(future: Future) -> None:
+            try:
+                self._fit_done(future)
+            finally:
+                slots.release()
+
+        futures: list = [None] * len(jobs)
+        last = float("inf")
+        for i in sorted(range(len(jobs)), key=lambda i: self.rank.get(jobs[i][1][0], last)):
+            slots.acquire()
+            futures[i] = self.pool.submit(fn, jobs[i])
+            futures[i].add_done_callback(done)
+        wait(futures)
+        return [f.result() for f in futures]
+
+    def _fit_done(self, future: Future) -> None:
+        if not future.cancelled() and future.exception() is None:
+            self._release(future.result())
+
+    def _release(self, produced: dict, error: BaseException | None = None, final: bool = False):
+        with self.lock:
+            self.fits.update(produced)
+            if final:
+                self.done, self.error = True, error
+            genes = list(self.waiting) if final else [g for g in produced if g in self.waiting]
+            held = [w for g in genes for w in self.waiting.pop(g)]
+        for fn, job, future in held:
+            if error is None:
+                self.pool.submit(_run_into, fn, job, future)
+            else:
+                future.set_exception(error)
+
+
+def _run_into(fn, job, future: Future) -> None:
+    """Run `fn(job)` and put its result or error in `future`."""
+    try:
+        future.set_result(fn(job))
+    except BaseException as e:
+        future.set_exception(e)
 
 
 def _run_target_chunks(
@@ -1605,15 +2054,33 @@ def _run_target_chunks(
     n_jobs: int,
     gene_backend: str | None = None,
     gene_n_jobs: int | None = None,
+    depth: int | None = None,
+    gene_fits: Callable[[], dict] | None = None,
+    budget: tuple[float, Callable[[list[str], dict | None], float]] | None = None,
 ) -> dict:
     """Test every pair one chunk of targets at a time, gene-outer within a chunk.
 
     `prepare(ids)` builds a chunk's target state; `gene_job((gene_id, targets))`
     tests one gene against the chunk's targets it is paired with, reading
     `shared_state` and the chunk's `target_precomps` from `_WORKER_STATE`.
+    `gene_fits`, when given, returns the gene fits that `shared_state` then
+    holds as `gene_precomps`; it is called once, after the first prepares are
+    submitted. With a thread gene pool it runs on a thread of its own, the
+    fits run on the gene pool through `_GeneFitGate`, and a gene job starts
+    once its gene is fit; a fit's error is raised here.
     `gene_backend` and `gene_n_jobs` override the gene pool's backend and
     width; by default they follow `gene_job_backend` and `n_jobs`.
-    Chunks are prepared up to `_PREFETCH_DEPTH` ahead when `n_jobs > 1`.
+    When `n_jobs > 1`, `depth` chunks (by default `_PREFETCH_DEPTH`, or
+    `PYSCEPTRE_PREFETCH_DEPTH`) are prepared at once, never more than the
+    chunks after the first, and up to `_PREFETCH_EXTRA` more are queued
+    behind them. `budget`, when given, is `(max_bytes, chunk_bytes)`:
+    `chunk_bytes(ids, None)` estimates a submitted chunk's bytes and
+    `chunk_bytes(ids, prepared)` measures a finished one's, and a further
+    prepare is submitted only while the submitted, untested chunks' bytes plus
+    its estimate stay within `max_bytes`, or when none is outstanding.
+    With more than one gene worker and threads, one pool serves the whole run
+    and holds up to two chunks' gene jobs, so `target_precomps` then holds
+    both chunks' targets; under fork each chunk gets its own pool.
     Returns the result rows keyed by `(gene_id, target_id)`.
     """
     rows: dict = {}
@@ -1631,28 +2098,116 @@ def _run_target_chunks(
         gene_n_jobs = n_jobs
     # PYSCEPTRE_PREFETCH_DEPTH overrides the default, for tuning on a
     # machine whose balance differs.
-    _d = os.environ.get("PYSCEPTRE_PREFETCH_DEPTH", "")
-    want_depth = int(_d) if _d.isdigit() and int(_d) > 0 else _PREFETCH_DEPTH
-    depth = min(want_depth, len(chunks) - 1) if resolve_n_jobs(n_jobs) > 1 else 0
+    if depth is None:
+        depth = _prefetch_depth(_PREFETCH_DEPTH)
+    depth = min(depth, len(chunks) - 1) if resolve_n_jobs(n_jobs) > 1 else 0
     prefetch = ThreadPoolExecutor(max_workers=depth) if depth > 0 else None
+    queued = min(depth + _PREFETCH_EXTRA, len(chunks)) if depth > 0 else 0
     pending: deque = deque()
+    # Submission state, shared with the prepares' done callbacks under `lock`:
+    # the next chunk to submit, and each outstanding prepare's bytes.
+    lock = threading.RLock()
+    nxt = 0
+    charged: dict = {}
+    closed = False
+
+    def top_up() -> None:
+        nonlocal nxt
+        with lock:
+            while not closed and nxt < len(chunks) and len(pending) < queued:
+                if budget is not None:
+                    est = budget[1](chunks[nxt], None)
+                    if pending and sum(charged.values()) + est > budget[0]:
+                        return
+                future = prefetch.submit(prepare, chunks[nxt])
+                nxt += 1
+                pending.append(future)
+                if budget is not None:
+                    charged[future] = est
+                    future.add_done_callback(prepared)
+
+    def prepared(future: Future) -> None:
+        # A failed prepare keeps its estimate; its error is raised where it is popped.
+        if future.cancelled() or future.exception() is not None:
+            return
+        held = budget[1](None, future.result())
+        with lock:
+            if closed:
+                return
+            if future in charged:
+                charged[future] = held
+            top_up()
+
+    # One thread pool for the run, so a chunk's gene jobs start while the
+    # previous chunk's last ones run; docs/design.md, "One gene pool across
+    # target chunks".
+    gene_workers = resolve_n_jobs(gene_n_jobs)
+    gene_pool = None
+    if gene_workers > 1 and (gene_backend or parallel_backend()) != "fork":
+        gene_pool = ThreadPoolExecutor(max_workers=gene_workers)
+    live_precomps: dict = {}
+    in_flight: deque = deque()
+    gate = fitter = fitted = None
+
+    def drain_oldest() -> None:
+        ids, futures = in_flight.popleft()
+        for future in futures:
+            rows.update(future.result())
+        for t in ids:
+            del live_precomps[t]
+
     try:
         # Prime the pipeline so `depth` fits are in flight before the first
         # chunk's genes are tested, rather than one.
-        for i in range(depth):
-            pending.append(prefetch.submit(prepare, chunks[i]))
+        top_up()
+        chunk_of = {t: c for c, ids in enumerate(chunks) for t in ids}
+        # Each chunk's gene jobs, in `pairs_by_gene` order, built in one pass over the pairs.
+        chunk_jobs: list[dict[str, list[str]]] = [{} for _ in chunks]
+        for gene_id, gene_pairs in pairs_by_gene.items():
+            for t in gene_pairs:
+                c = chunk_of.get(t)
+                if c is not None:
+                    chunk_jobs[c].setdefault(gene_id, []).append(t)
+        if gene_fits is not None and gene_pool is not None:
+            gate = _GeneFitGate(
+                gene_pool,
+                {
+                    g: min((chunk_of[t] for t in ts if t in chunk_of), default=len(chunks))
+                    for g, ts in pairs_by_gene.items()
+                },
+                # Half the pool; docs/design.md, "Gene jobs as their genes are fit".
+                max(1, gene_workers // 2),
+            )
+            shared_state = dict(shared_state, gene_precomps=gate.fits)
+            fitter = ThreadPoolExecutor(max_workers=1)
+            fitted = fitter.submit(gate.run, gene_fits)
+        elif gene_fits is not None:
+            shared_state = dict(shared_state, gene_precomps=gene_fits())
+        if gene_pool is not None:
+            _WORKER_STATE.update(
+                shared_state, target_precomps=live_precomps, shared_first_stage=True
+            )
+            submit = gene_pool.submit if gate is None else gate.submit
 
-        for chunk_i, chunk_ids in enumerate(chunks):
-            target_precomps = pending.popleft().result() if pending else prepare(chunk_ids)
-            ahead = chunk_i + depth
-            if prefetch is not None and ahead < len(chunks):
-                pending.append(prefetch.submit(prepare, chunks[ahead]))
+        for c, chunk_ids in enumerate(chunks):
+            # The head stays outstanding until its result is in, so a budget
+            # that never binds keeps the count-only schedule.
+            with lock:
+                future = pending[0] if pending else None
+            target_precomps = future.result() if future is not None else prepare(chunk_ids)
+            with lock:
+                if future is not None:
+                    pending.popleft()
+                    charged.pop(future, None)
+                top_up()
 
             # Gene-outer inside the chunk so each gene's pieces are rebuilt once
             # per chunk rather than once per pair: 244 genes x ~15 chunks is ~3,660
             # rebuilds (~0.1 min) against 33,066 rebuilds (~0.9 min), while
             # holding one gene's pieces (10.5 MB) instead of every gene's
-            # (2.56 GB).
+            # (2.56 GB). `piece_cache`, when the caller passes one, also keeps
+            # a gene's pieces between chunks within a byte cap; docs/design.md,
+            # "Gene pieces across target chunks".
             #
             # **That comparison is against R's CRT, and only its CRT.**
             # `crt_glm_factored_out` is target-outer and rebuilds a gene's pieces
@@ -1665,11 +2220,6 @@ def _run_target_chunks(
             # hold; the CRT does, which is what forces target chunking, and this
             # path uses one layout for both mechanisms. Fixing it means not
             # materializing per-target draws for permutations at all.
-            chunk_target_set = set(chunk_ids)
-            gene_jobs = [
-                (gene_id, [t for t in gene_pairs if t in chunk_target_set])
-                for gene_id, gene_pairs in pairs_by_gene.items()
-            ]
             # Longest first. A gene's job costs roughly one piece rebuild plus one
             # test per pair, so pair count is a good proxy for duration, and they
             # vary a lot -- day0 has a median of 154 targets per gene and a max of
@@ -1682,7 +2232,7 @@ def _run_target_chunks(
             # optimal makespan. Ordering only affects scheduling: each gene job is
             # independent and results are collected into a dict, so this cannot
             # change a number.
-            gene_jobs = sorted((job for job in gene_jobs if job[1]), key=lambda j: -len(j[1]))
+            gene_jobs = sorted(chunk_jobs[c].items(), key=lambda j: -len(j[1]))
 
             # Genes within a chunk are independent -- each rebuilds its own pieces
             # from this chunk's already-drawn synthetic index sets -- so this is
@@ -1691,14 +2241,45 @@ def _run_target_chunks(
             # concurrently would change every p-value, and chunk-parallelism would
             # multiply `chunk_memory_gb` by the worker count instead of sharing one
             # chunk's draws.
-            _WORKER_STATE.update(shared_state, target_precomps=target_precomps)
-            for produced in _map_jobs(gene_job, gene_jobs, gene_n_jobs, backend=gene_backend):
-                rows.update(produced)
-            _WORKER_STATE.clear()
+            if gene_pool is not None:
+                live_precomps.update(target_precomps)
+                # Each target's stage-1 by-cell arrays, built once, ahead of the gene
+                # jobs that read them; docs/design.md, "Stage-1 cell order built once".
+                if shared_state.get("B1"):
+                    for target in target_precomps.values():
+                        prebuild = getattr(getattr(target, "draws", None), "prebuild_cells", None)
+                        if prebuild is not None:
+                            prebuild(gene_pool.submit, 0, shared_state["B1"])
+                in_flight.append(
+                    (list(target_precomps), [submit(gene_job, job) for job in gene_jobs])
+                )
+                while len(in_flight) > 1:
+                    drain_oldest()
+            else:
+                _WORKER_STATE.update(shared_state, target_precomps=target_precomps)
+                for produced in _map_jobs(gene_job, gene_jobs, gene_n_jobs, backend=gene_backend):
+                    rows.update(produced)
+                _WORKER_STATE.clear()
 
-            del target_precomps  # free this chunk's synthetic_idxs before the next one
+            del target_precomps  # free this chunk's synthetic_idxs once its jobs are done
 
+        while in_flight:
+            drain_oldest()
+        if fitted is not None:
+            fitted.result()
     finally:
+        if gene_pool is not None:
+            # Waits for running jobs, so none outlives the state it reads.
+            gene_pool.shutdown(wait=True, cancel_futures=True)
+            _WORKER_STATE.clear()
+        if fitter is not None:
+            fitter.shutdown(wait=True)
+        # `top_up` and `prepared` refer to each other; dropping one breaks the
+        # cycle, so the prepare closure's arrays are freed on return rather
+        # than at the next garbage collection.
+        with lock:
+            closed = True
+            top_up = None
         if prefetch is not None:
             # Cancel any in-flight prepare on the way out, including on an
             # exception, so a failed run does not wait on a chunk nobody

@@ -96,7 +96,7 @@ def run_low_level_test_full(
             got = null_statistics_fn(lo, hi)
             if got is not None:
                 return got
-        return compute_null_statistics_from_draws(stacked, draws.slice(lo, hi))
+        return draws.null_statistics(stacked, lo, hi)
 
     if len(trt_idxs) == 0:
         # Nothing treated, nothing to test; sceptre's pairwise QC never lets such a pair in.

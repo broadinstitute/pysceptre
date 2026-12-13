@@ -36,6 +36,8 @@ class PrecomputationPieces:
     # `pipeline/discovery.py::summarize_gene_fits`.
     min_eigenvalue: float = float("nan")
     max_eigenvalue: float = float("nan")
+    # Each cell's norm of `D[:, i]`, for the stage-1 bounds (`score_stat`, `placement_first_stage_many`).
+    h: np.ndarray | None = None
 
 
 def compute_D_matrix(Zt_wZ: np.ndarray, wZ: np.ndarray) -> np.ndarray:
@@ -76,4 +78,5 @@ def compute_precomputation_pieces(
         D=D,
         min_eigenvalue=float(eigvals[0]),
         max_eigenvalue=float(eigvals[-1]),
+        h=np.sqrt(np.einsum("ki,ki->i", D, D)),
     )

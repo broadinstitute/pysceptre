@@ -31,7 +31,7 @@ import pandas as pd
 
 from ..crt import sampler as _sampler
 from ..glm.design import targets_in_span, validate_design_matrix
-from ..glm.irls import x_outer_flat
+from ..glm.irls import x_outer_flat, x_outer_triu
 from ..precompute.pieces import compute_precomputation_pieces
 from ..test_statistic.resampling import run_low_level_test_full, run_low_level_test_screened
 from ..test_statistic.score_stat import FlatDraws, stack_pieces
@@ -547,6 +547,8 @@ def iter_trans_analysis(
         fits = _gene_fits_for(
             genes, gene_fits, response_matrix, gene_ids, covariate_matrix, xo, design, n_jobs
         )
+        # The reference run fit its targets on the triangle; `glm.irls.x_outer_triu`.
+        xo = None if design is not None else x_outer_triu(covariate_matrix)
         targets = _prepare_targets(
             chosen,
             grna_target_cells,
@@ -560,7 +562,7 @@ def iter_trans_analysis(
             n_jobs=n_jobs,
             fit_concurrency=fit_concurrency,
         )
-        # Every fit is done; the (n, p^2) array is the largest object alive and
+        # Every fit is done; the outer-product array is the largest object alive and
         # forked workers would otherwise carry it.
         del xo
         gc.collect()
