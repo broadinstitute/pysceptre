@@ -260,6 +260,12 @@ def test_targets_carry_no_fitted_probabilities_under_permutations():
     assert all(p.fitted_probabilities is not None for p in crt.values())
 
 
+def test_no_targets_give_no_precomputations_on_the_crt_path():
+    """The batched logistic fit takes an empty target dict and returns nothing."""
+    _, _, X, _ = _screen()
+    assert discovery.fit_all_targets({}, X, B1=10, B2=10, B3=0, seed=0) == {}
+
+
 def test_prefix_sums_match_the_per_target_matmul_bit_for_bit():
     """The whole point: two routes to the same segment sums.
 
