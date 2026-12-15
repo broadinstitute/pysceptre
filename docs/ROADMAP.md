@@ -171,6 +171,14 @@ Ranked by measured win over effort.
 | T2.3 Parallelize `fit_all_targets` | **measured, and mostly blocked** -- see below | measured |
 | ~~T2.4 Sparse-aware `fit_all_genes`~~ | **already resolved**; the premise was stale | done |
 | T2.7 The trans background on 8 x 16 cores | **estimated** 2.5M -> 0.2M core-s, about 30 min on 128 cores | estimate |
+| T2.8 All-pairs runs on the trans engine | **measured** on a laptop before 0.7.0: 0.99 ms a pair in full, 0.21 ms screened, at 14 workers; not yet on Linux | measured |
+| T2.9 Gene workers above eight chunks at 16 and 32 workers | **unmeasured**: the threshold rests on 8 workers | unmeasured |
+| T2.10 Permutation scans without the memory cap | **estimated**; profile first, and no result can move | estimate |
+
+**Suggested order for the CPU items (2026-10-27):** T2.8's first-stage fix
+and its Linux measurement, then T2.9, then a prototype of T2.7's stage-1
+kernel on T2.8's simulated shape, then T2.10 once it is profiled. T5.1
+stays tabled.
 
 **T2.1/T2.2/T2.5 are done.** The per-pair statistic no longer gathers
 `D[:, flat_idxs]` at all: the draws are a `(B, n_cells)` 0/1 CSR matrix and
@@ -322,6 +330,24 @@ stage.
    and draws its own eighth of the targets (structured fits, a minute or
    two), then sweeps every gene once, rebuilding `mu`, `w` and `a` per gene.
 
+**Gene blocks (an addition, unmeasured).** Step 1's kernel can take a block
+of genes against each target's draw listing, so each listed cell's index
+and covariate values are read once per block rather than once per gene, and
+it can count stage-1 exceedances as it goes instead of returning every
+resample's statistic. Eugene Katsevich's experimental CUDA branch does both
+(`ekatsevi/pysceptre`, branch `codex/gasperini-allpairs-gpu`, after 0.6.0;
+its `docs/gpu-cartesian.md`), from compact `a` and `w` planes and the
+inverse-information form of the variance, the route step 1 takes. Neither
+idea needs a GPU, and its kernels are a reference for this one. Since 0.7.0
+the discovery engine has the second idea and a step toward the first: a
+gene job runs the first stage of all its targets in one pass over `stacked`
+and gets the counts from bounds (docs/design.md, "One stage-1 pass per gene
+job" and "Stage-1 counts from bounds"). What remains is several genes per
+pass. The block
+width is a parameter to measure against the budget below, not a given:
+every gene of a block holds its `a` and `w`, about 25 MB a gene at 1.55M
+cells.
+
 **Budget per job (estimates).**
 
 | | resident counts | streamed counts |
@@ -404,7 +430,137 @@ bits of `M` and `mu` depend on the CPU class, the BLAS thread count and the
 covariate matrix's layout, so production runs where the reference ran.
 
 Related: T2.6 on the many-covariates branch (the per-chunk rebuild at large
-`p`), which the structured solver and this design both address.
+`p`), which the structured solver and this design both address; T2.8, whose
+all-pairs runs the same kernel would speed up.
+
+### T2.8 All-pairs runs on the trans engine -- OPEN
+
+**Why.** Every gene against every target (64.5M pairs on a Gasperini export
+of 12,915 genes x 4,993 targets) is a trans run in all but name.
+`run_discovery_analysis` tests it chunk by chunk, with a worker pool per
+chunk and threads above eight chunks (T2.9). `iter_trans_analysis` prepares
+every target of a call first and then maps the genes over one pool, `fork`
+on Linux, and a pair it tests in full matches `run_discovery_analysis` bit
+for bit under the conditions its docstring states.
+
+**Measured, on a laptop, before 0.7.0** (whose faster discovery engine these
+figures predate). Negative binomial counts with no effects,
+simulated on that screen's own target cell sets, gRNA nonzero counts and
+batch labels, with each cell's UMI and nonzero counts simulated too (205,584
+cells, p = 5, 98.4% of pairs passing pairwise QC), in pilots of 250 to 400
+genes against 250 to 400 targets with the gene fits cached, on a 14-core
+Apple M4 Max (Accelerate, numba):
+
+| | full | screened |
+|---|---|---|
+| wall per pair, 14 workers | 0.99 ms | 0.21 ms |
+| wall per pair, 8 workers | 1.2 ms | 0.24 ms |
+| CPU per pair, 8 workers | 9.8 ms | 1.8 ms |
+| 63.5M QC-passing pairs, 14 workers, fits included (extrapolated) | about 18 h | about 4 h |
+
+About 1.9% of pairs escalate. Screened against full on 61,196 pairs: fold
+changes, `z_orig` and every unscreened p-value bit for bit, every floor at
+or below the full p-value, and the same knockdown calls (fold change below
+1) at p of 0.05, 0.01, 1e-3 and 1e-4. Only 2.3% of the pairs were tested in
+full; about half were screened by their fold change and half stopped early.
+
+**What it lacks as a discovery route.**
+
+- It is built as the specificity check's background. `reference_pairs`
+  fixes the target fit chunks (`trans_fit_chunks`), so an all-pairs caller
+  has to supply a layout; the README documents it only for the specificity
+  check, where a reference run supplies it.
+- CRT with the skew-normal approximation, the complement control group and
+  the union strategy only, and numba is required.
+- **A screened pair has no p-value** (`p_value` is NaN, with a floor or a
+  fold change screen), so a BH adjustment over the complete family needs
+  full mode. Screened mode answers knockdown calls against a cutoff, which
+  is what the specificity check reads; it is not a cheaper discovery run. In
+  the pilot above, 301 pairs with a fold change of 1 or more had a full-mode
+  p-value at or below 0.01 and none under the screens.
+- No multiple-testing correction, as for `run_discovery_analysis`: the
+  caller adjusts the complete family (README, "Reproducibility and
+  incremental analysis").
+
+**Work, in order.**
+
+1. *Serve a full pair's first stage from the prebuilt blocks.* `FlatDraws`
+   prebuilds only the screened mode's `block_rows` blocks (32 rows by
+   default), so a pair tested in full builds its target's `[0, B1)` matrix
+   again on every call, once per gene: a fresh array of ones, the index
+   pointers and the CSR. A sparse product is formed row by row, so taking
+   those rows from the blocks should keep the bits at no memory cost; the
+   change lands with a test that holds it bit for bit to today's route.
+   Gain unmeasured.
+2. *Measure on Linux* at 16 and 32 workers: `run_discovery_analysis`
+   against `iter_trans_analysis` in full mode on the same family, recording
+   wall time, `(user + sys) / wall` and peak memory. This also gives T2.9
+   its numbers.
+3. *Document the route*, or add a thin entry point that builds the layout
+   itself: `reference_pairs` and shards for an all-pairs family, with gene
+   fits cached by `fit_gene_cache`, in docs/design.md next to "The trans
+   background".
+
+**Shards.** A machine that cannot hold every target's draws runs shards
+(`fit_chunk_ids`). Each shard fits only its own chunks' targets and rebuilds
+every gene's pieces once, a fixed cost measured at about 3.7 ms of CPU per
+gene per shard on the shape above (from three shard widths), about 48 s of
+CPU a shard for 12,915 genes.
+
+Related: T2.7, whose stage-1 kernel would speed these runs up as well.
+
+### T2.9 Gene workers above eight chunks at 16 and 32 workers -- OPEN
+
+`gene_job_backend` switches the per-chunk gene pool to threads once a run
+has more than eight chunks (`_THREAD_ABOVE_N_CHUNKS`), since a CRT run
+builds one pool per chunk and a fork per chunk then costs more than the GIL.
+The threshold rests on two measurements at 8 workers on an `n2-standard-16`
+(docs/design.md, "Choosing a parallel backend"). At 16 or 32 workers that
+many threads share one GIL, and each chunk's fork starts two or four times
+as many processes; which costs more there is not measured.
+`PYSCEPTRE_BACKEND=fork` cannot settle it on a caller's machine: it sets the
+platform default, and `gene_job_backend` still returns threads above eight
+chunks.
+
+1. Measure fork against threads on a many-chunk CRT run at 16 and 32
+   workers on Linux, recording occupancy as the 8-worker runs did.
+2. Let an explicit `PYSCEPTRE_BACKEND` win over the chunk count, and move
+   the threshold if step 1 says to.
+
+**Prerequisite: T1.9.** Threads above eight chunks also keep most forks away
+from its risk: forking while a prefetch thread may hold a lock. A run of
+217 chunks under `fork` would take that risk 217 times, so T1.9's fix comes
+first. T2.8's route forks once per call, after every target is prepared,
+and does not have this problem.
+
+### T2.10 Permutation scans without the memory cap -- OPEN
+
+Under permutations a gene's null sums for every target are one prefix scan
+along the shared rows (`PermutationPrefixSums`), used when the gene's
+demand clears `prefix_scan_pays`. The scan is `B * m * (p + 2) * 8` bytes,
+`m` the largest target, and above `max_bytes` (256 MB) every pair falls
+back to its own draw matrix for that stage. That admits stage 1 only while
+`m * (p + 2)` stays under about 64,000 (an `m` of about 4,900 at day0's
+`p + 2 = 13`). Later stages are declined on both shapes at hand: day0's
+stage 2 by a factor of 3.6, and at `m = 4,376` and `p + 2 = 7` stage 2's
+scan is 1.2 GB, so each escalating pair builds and multiplies its own
+4,999-row matrix.
+
+0. *Profile first*: an all-pairs permutation run on T2.8's simulated shape,
+   split into scans, per-pair matrices and per-pair overhead. If the
+   per-pair overhead dominates, nothing below is the fix.
+1. *Stream the scan in row blocks.* Each row's cumulative sum is its own,
+   so blocks of rows give the same values as one scan, in bounded memory.
+2. *Gate a later stage on its own demand*, the summed `n_trt` of the pairs
+   that reached it, rather than on the whole gene's. That puts `_gene_job`
+   in two passes, every pair's first stage before any pair's second.
+
+The scan and the matrix route are bit-identical (docs/design.md, "When the
+permutation prefix scan pays, and when it does not"), so neither change can
+move a result. **Estimated, not measured**: with about 2% of an all-pairs
+gene's 4,993 targets escalating, stage 2's demand is about 100 targets of
+about 950 cells, nearly three times what `SCAN_BREAK_EVEN` asks of a scan
+of `m = 4,376`. A cis gene, with about 147 targets, stays on the matrices.
 
 ### Note on the performance figures
 
@@ -559,6 +715,15 @@ generate draws on-device (they are the large object), VRAM makes T1.1
 streaming a prerequisite, `threadpool_limits(1)` is CPU-BLAS-specific and does
 not carry over, and the CPU fallback must keep working via the same optional
 extra pattern numba uses.
+
+**2026-10-27.** A CUDA route for complete gene-by-target families now
+exists outside this repository, in Eugene Katsevich's experimental branch
+(`ekatsevi/pysceptre`, `codex/gasperini-allpairs-gpu`, after 0.6.0). It is
+left there for now. As written its CRT route allows at most 16 design
+columns and keeps every draw bank on the device (its
+`docs/gpu-cartesian.md`), so it does not reach T2.7's screen. Its main ideas
+need no GPU and are in T2.7 (gene blocks) and T2.10. Revisit once those and
+T2.8 are measured.
 
 ### Ideas from rapidglm (T5.2 to T5.4)
 
