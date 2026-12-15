@@ -560,6 +560,60 @@ streaming a prerequisite, `threadpool_limits(1)` is CPU-BLAS-specific and does
 not carry over, and the CPU fallback must keep working via the same optional
 extra pattern numba uses.
 
+### Ideas from rapidglm (T5.2 to T5.4)
+
+Found on 2026-12-15 while reading the docs of
+[rapidglm](https://github.com/morphic-bio/rapidglm) 1.7.0 (commit `bfa4ae1`,
+MIT): its `METHODS.md` ("Resampling", "Mergeable null start") and its
+`docs/SCEPTRE_*.md` and `docs/CRT_STEPS.md`. Only the docs were read, not its
+C++ source, and no rapidglm figure below was reproduced here. Most of its
+speed-ups pysceptre already has: draws shared by a target's genes (its opt-in
+`reuse_draws`, sceptre's own law and pysceptre's default), streams keyed by
+target, O(inclusions) CRT sampling, and a stage-1 pass in cache-sized blocks
+of cells. Its 5.6 to 6.1x is against R sceptre on its own machine, at a
+discovery Jaccard of 0.85 to 0.90 with R; no comparison with pysceptre
+exists. Code ported from it needs a `THIRD_PARTY_LICENSES` entry.
+
+### T5.2 First-stage early stop in discovery, opt-in -- IDEA
+
+`run_trans_analysis` already ends a pair's first stage once it cannot
+escalate (`p_exact_below`, checked every `block_rows = 32` resamples) and
+reports `p_value` NaN with a `p_value_floor`. Discovery needs a p-value for
+BH, so the idea is rapidglm's `sequential_screen`: report the Besag-Clifford
+sequential p-value h/l (two-sided: twice the side that stopped), raised to at
+least the smallest p-value a full stage-1 stop can give. A pair that
+escalates keeps today's result exactly; a stopped pair's p-value is valid
+but is no longer sceptre's, so this is an option, never the default.
+Unmeasured: rapidglm turns off its batch scoring in this mode, and
+pysceptre's stage 1 reads draws in cell order ("One stage-1 pass per gene
+job" in `docs/design.md`), so the gain is not known.
+
+### T5.3 Warm start for the NT-cells per-pair refit -- IDEA
+
+The NT-cells path refits each pair's GLM from scratch, as R does.
+rapidglm's "mergeable null start" fits the gene once on all cells, then
+starts each pair from that fit: one Fisher-scoring step and one Newton step
+in log theta from the pair's totals (the NT cells' totals summed once per
+gene), then Newton refinement to the same convergence criteria, and a cold
+fit as fallback. rapidglm reports 2.3x on that path with KS acceptance of the
+skew-normal fit and 1.25x with its stricter default (Replogle K562 pilot, 16
+threads). The IRLS on `dev` takes no starting coefficients;
+`relaxed-discovery` has a warm start for the binomial fits only. Results
+agree to convergence tolerance, not bit for bit, so it belongs on the relaxed
+branch; `test_low_moi_vs_r.py` compares coefficients at `rtol=1e-6`.
+
+### T5.4 Check the skew-normal tail on real discoveries -- IDEA
+
+A finding, not a speed-up. On 100 Gasperini targets x 7,418 genes rapidglm
+counted the tail over 1 to 4 million draws for 26 pairs. For 7 of them, all
+with positive statistics where the null has a heavy right tail, the p-value
+of the KS-accepted skew-normal fit was 8 to several thousand times too small,
+and sceptre 0.99.0 called 5 of the 7 discoveries. Its default since 1.0.0 is
+a stricter tail check (`fit_check=strict`, `METHODS.md`, "Resampling").
+The first step is cheap: repeat the tail count on pysceptre's own
+discoveries. Changing the acceptance rule would depart from sceptre and is a
+decision for the paper, not a port.
+
 ## Tier 4 -- scope extensions
 
 Reprioritised: the preprint now drives this tier. The calibration check is
